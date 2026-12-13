@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 
 
-BIN_DIR = Path.home() / ".local" / "bin"
+# Tests exercise the installed utilities; set SHARED_MEMORY_BIN_DIR to test another copy.
+BIN_DIR = Path(os.environ.get("SHARED_MEMORY_BIN_DIR", Path.home() / ".local" / "bin"))
 
 
 class MockMemoryHandler(BaseHTTPRequestHandler):
@@ -16,6 +17,7 @@ class MockMemoryHandler(BaseHTTPRequestHandler):
 
     store = []
     harvest_candidates = []
+    ratings = {}
     fail_health = False
 
     def log_message(self, format, *args):
@@ -58,14 +60,37 @@ class MockMemoryHandler(BaseHTTPRequestHandler):
                 "metadata": data.get("metadata", {}),
             }
             self.store.append(rec)
-            self._send_json(201, rec)
+            # Same shape as mcp-memory-service's MemoryCreateResponse.
+            self._send_json(
+                200,
+                {
+                    "success": True,
+                    "message": "Memory stored successfully",
+                    "content_hash": rec["content_hash"],
+                    "memory": rec,
+                },
+            )
+
+        elif self.path.startswith("/api/quality/memories/") and self.path.endswith("/rate"):
+            content_hash = self.path.split("/")[4]
+            self.ratings[content_hash] = data
+            self._send_json(200, {"success": True, "content_hash": content_hash})
 
         elif self.path == "/api/search/by-tag":
             req_tags = set(data.get("tags", []))
-            matches = [
-                m for m in self.store if req_tags.issubset(set(m.get("tags", [])))
-            ]
-            self._send_json(200, {"memories": matches})
+            if data.get("match_all"):
+                matches = [m for m in self.store if req_tags.issubset(set(m.get("tags", [])))]
+            else:
+                matches = [m for m in self.store if req_tags & set(m.get("tags", []))]
+            # Same shape as mcp-memory-service: each hit wrapped under "memory".
+            self._send_json(
+                200,
+                {
+                    "results": [{"memory": m, "similarity_score": 1.0} for m in matches],
+                    "total_found": len(matches),
+                    "search_type": "tag",
+                },
+            )
 
         elif self.path == "/api/harvest":
             self._send_json(200, {"candidates": self.harvest_candidates})
@@ -78,6 +103,7 @@ class MockMemoryHandler(BaseHTTPRequestHandler):
 def mock_memory_server():
     MockMemoryHandler.store = []
     MockMemoryHandler.harvest_candidates = []
+    MockMemoryHandler.ratings = {}
     MockMemoryHandler.fail_health = False
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), MockMemoryHandler)
@@ -240,6 +266,36 @@ def test_sync_context_renders_global_and_project_scope(tmp_path, mock_memory_ser
     assert "Old deprecated decision" not in content
 
 
+def test_sync_context_matches_lowercase_scope_for_mixed_case_repo(tmp_path, mock_memory_server):
+    base_url, handler = mock_memory_server
+    repo_dir = tmp_path / "Sample-Repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+    handler.store.append(
+        {
+            "content_hash": "h1",
+            "content": "Mixed-case repo memory.",
+            "tags": ["tier:semantic", "scope:project:sample-repo", "status:active"],
+        }
+    )
+
+    env = os.environ.copy()
+    env["MCP_MEMORY_URL"] = base_url
+    res = subprocess.run(
+        [str(BIN_DIR / "sync-shared-memory-context")],
+        input=json.dumps({"cwd": str(repo_dir)}),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+
+    content = (repo_dir / ".ai-context" / "memory-context.md").read_text(encoding="utf-8")
+    assert "Mixed-case repo memory." in content
+    assert "scope:project:sample-repo" in content
+
+
 def test_harvest_hook_stages_without_committing_to_db(tmp_path, mock_memory_server):
     base_url, handler = mock_memory_server
     staging_dir = tmp_path / "staging"
@@ -279,3 +335,157 @@ def test_harvest_hook_stages_without_committing_to_db(tmp_path, mock_memory_serv
     staged = json.loads(candidates_file.read_text(encoding="utf-8").splitlines()[0])
     assert staged["suggested_scope"] == "scope:project:my-service"
     assert "SQLite WAL mode" in staged["content"]
+
+
+def test_review_promotes_and_rates_approved_candidate(tmp_path, mock_memory_server):
+    base_url, handler = mock_memory_server
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    (staging_dir / "candidates.jsonl").write_text(
+        json.dumps(
+            {
+                "project": "my-service",
+                "suggested_scope": "scope:project:my-service",
+                "suggested_tags": ["sqlite"],
+                "content": "Use SQLite WAL mode for concurrent reads because writers block readers otherwise.",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["MCP_MEMORY_URL"] = base_url
+    env["MCP_MEMORY_STAGING_DIR"] = str(staging_dir)
+
+    # approve, default tier, default scope, keep text as-is
+    res = subprocess.run(
+        [str(BIN_DIR / "review-memory-candidates")],
+        input="a\n\n\n\n",
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    assert len(handler.store) == 1
+    stored = handler.store[0]
+    assert "scope:project:my-service" in stored["tags"]
+    # The user's approval is recorded as a thumbs-up so the memory is not left
+    # at the classifier's low score for terse notes.
+    assert handler.ratings[stored["content_hash"]]["rating"] == 1
+
+
+IMPORTER = Path(__file__).resolve().parent / "import_claude.sh"
+
+
+def _encode_project_dir(path: Path) -> str:
+    """Claude Code names project folders after the cwd with every non-alphanumeric as '-'."""
+    return "".join(c if c.isalnum() else "-" for c in str(path))
+
+
+def _write_note(claude_dir: Path, project_dir: str, name: str, note_type: str, body: str) -> None:
+    mem_dir = claude_dir / "projects" / project_dir / "memory"
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    (mem_dir / f"{name}.md").write_text(
+        f"---\nname: {name}\ndescription: \"About {name}\"\nmetadata:\n  type: {note_type}\n---\n\n{body}\n",
+        encoding="utf-8",
+    )
+    (mem_dir / "MEMORY.md").write_text(f"- [{name}]({name}.md) — index line\n", encoding="utf-8")
+
+
+def _run_importer(claude_dir: Path, base_url: str, *extra):
+    return subprocess.run(
+        ["sh", str(IMPORTER), "--claude-dir", str(claude_dir), "--url", base_url, *extra],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_importer_stores_one_memory_per_note(tmp_path, mock_memory_server):
+    base_url, handler = mock_memory_server
+    claude_dir = tmp_path / "claude"
+    (claude_dir).mkdir()
+    (claude_dir / "CLAUDE.md").write_text("# Rules\n\nSome global instruction paragraph text.\n", encoding="utf-8")
+
+    workspace = tmp_path / "work" / "ghost-docker"
+    workspace.mkdir(parents=True)
+    proj = _encode_project_dir(workspace)
+    _write_note(
+        claude_dir, proj, "ghost-local-test-setup", "feedback",
+        "First paragraph of the note.\n\n**Why:** a reason.\n\n- a bullet\n- another bullet with [[other-note]]",
+    )
+    # A session transcript records the real working directory.
+    (claude_dir / "projects" / proj / "session.jsonl").write_text(
+        json.dumps({"type": "user", "cwd": str(workspace)}) + "\n", encoding="utf-8"
+    )
+
+    res = _run_importer(claude_dir, base_url)
+    assert res.returncode == 0, res.stderr
+
+    assert len(handler.store) == 1, [m["content"] for m in handler.store]
+    mem = handler.store[0]
+    assert mem["content"].startswith("First paragraph of the note.")
+    assert "**Why:** a reason." in mem["content"]
+    assert "- another bullet with other-note" in mem["content"]
+    assert "name:" not in mem["content"] and "---" not in mem["content"]
+    assert "scope:project:ghost-docker" in mem["tags"]
+    assert "tier:profile" in mem["tags"]
+    assert "status:active" in mem["tags"]
+    assert "note:ghost-local-test-setup" in mem["tags"]
+    assert mem["memory_type"] == "decision"
+
+
+def test_importer_resolves_scope_from_path_without_transcript(tmp_path, mock_memory_server):
+    base_url, handler = mock_memory_server
+    claude_dir = tmp_path / "claude"
+    existing = tmp_path / "Nextcloud" / "Photos"
+    existing.mkdir(parents=True)
+    _write_note(claude_dir, _encode_project_dir(existing), "cat-names", "user", "The cats are named here.")
+    # Deleted repo: only its parent still exists.
+    _write_note(
+        claude_dir, _encode_project_dir(tmp_path / "Projects" / "old-thing"), "old-note", "project",
+        "Note about a deleted repo.",
+    )
+    (tmp_path / "Projects").mkdir()
+
+    res = _run_importer(claude_dir, base_url)
+    assert res.returncode == 0, res.stderr
+
+    by_note = {next(t for t in m["tags"] if t.startswith("note:")): m for m in handler.store}
+    assert "scope:project:photos" in by_note["note:cat-names"]["tags"]
+    assert "tier:profile" in by_note["note:cat-names"]["tags"]
+    assert "scope:project:old-thing" in by_note["note:old-note"]["tags"]
+    assert "tier:semantic" in by_note["note:old-note"]["tags"]
+
+
+def test_importer_skips_notes_already_in_store(tmp_path, mock_memory_server):
+    base_url, handler = mock_memory_server
+    claude_dir = tmp_path / "claude"
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    _write_note(claude_dir, _encode_project_dir(workspace), "curated", "project", "Original note text.")
+    handler.store.append(
+        {
+            "content_hash": "curated_1",
+            "content": "A rewritten, curated version of the note.",
+            "tags": ["tier:semantic", "scope:project:repo", "status:active", "note:curated"],
+        }
+    )
+
+    res = _run_importer(claude_dir, base_url)
+    assert res.returncode == 0, res.stderr
+    assert len(handler.store) == 1
+    assert "skipped 1" in res.stdout.lower()
+
+
+def test_importer_dry_run_writes_nothing(tmp_path, mock_memory_server):
+    base_url, handler = mock_memory_server
+    claude_dir = tmp_path / "claude"
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    _write_note(claude_dir, _encode_project_dir(workspace), "a-note", "reference", "Some reference text.")
+
+    res = _run_importer(claude_dir, base_url, "--dry-run")
+    assert res.returncode == 0, res.stderr
+    assert handler.store == []
+    assert "note:a-note" in res.stdout

@@ -4,7 +4,7 @@ set -eu
 # ==============================================================================
 # Shared Cross-Agent MCP Memory Suite Installer (Fedora Linux)
 # Installs:
-#   - doobidoo/mcp-memory-service[sqlite] (HTTP systemd user daemon)
+#   - doobidoo/mcp-memory-service[sqlite,ml] (HTTP systemd user daemon)
 #   - Daily atomic SQLite backup + Markdown/JSON export timer
 #   - CLI utilities: sync-shared-memory-context, agy-mem, backup-mcp-memory,
 #     restore-mcp-memory, claude-harvest-stage, review-memory-candidates
@@ -91,8 +91,11 @@ else
     UV_PYTHON_ARG="3.12"
 fi
 
-printf "==> [2/7] Installing mcp-memory-service[sqlite] via uv...\n"
-"${UV_BIN}" tool install --python "${UV_PYTHON_ARG}" --upgrade "mcp-memory-service[sqlite]"
+# The ml extra (transformers, torch) is needed to export the local quality
+# classifier to ONNX; without it every quality score falls back to implicit
+# usage signals. It is a large download (PyTorch).
+printf "==> [2/7] Installing mcp-memory-service[sqlite,ml] via uv...\n"
+"${UV_BIN}" tool install --python "${UV_PYTHON_ARG}" --upgrade "mcp-memory-service[sqlite,ml]"
 
 MEMORY_BIN="${BIN_DIR}/memory"
 if [ ! -x "${MEMORY_BIN}" ]; then
@@ -150,7 +153,9 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-api_base, project_name, out_path = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+# Scope tags are lowercase (scope:project:ionoswebserverconfig), so match on the
+# lowercased directory name.
+api_base, project_name, out_path = sys.argv[1], sys.argv[2].lower(), Path(sys.argv[3])
 
 def fetch_by_tags(tags):
     req = urllib.request.Request(
@@ -162,11 +167,18 @@ def fetch_by_tags(tags):
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-            if isinstance(payload, list):
-                return payload
-            return payload.get("memories") or payload.get("results") or []
     except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError):
         return []
+    if isinstance(payload, list):
+        items = payload
+    else:
+        items = payload.get("memories") or payload.get("results") or []
+    # mcp-memory-service wraps each hit as {"memory": {...}, "similarity_score": ...}.
+    return [
+        item["memory"] if isinstance(item.get("memory"), dict) else item
+        for item in items
+        if isinstance(item, dict)
+    ]
 
 global_mems = fetch_by_tags(["scope:global", "status:active"])
 project_mems = fetch_by_tags([f"scope:project:{project_name}", "status:active"])
@@ -649,14 +661,37 @@ if [ ! -s "${CANDIDATES_FILE}" ]; then
     exit 0
 fi
 
-python3 - "${CANDIDATES_FILE}" "${API_URL}" <<'PYEOF'
+# The script is read from fd 3, not stdin: with `python3 -` the heredoc takes
+# stdin and every input() prompt below would hit EOF.
+python3 /dev/fd/3 "${CANDIDATES_FILE}" "${API_URL}" 3<<'PYEOF'
 import json
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 candidates_path = Path(sys.argv[1])
 api_url = sys.argv[2]
+base_url = api_url.rsplit("/api/memories", 1)[0]
+
+
+def rate_approved(content_hash):
+    """Record the user's approval as a thumbs-up.
+
+    The local quality classifier scores terse technical notes low; the user's
+    rating outweighs it, so approved memories are not left looking low quality.
+    """
+    req = urllib.request.Request(
+        f"{base_url}/api/quality/memories/{content_hash}/rate",
+        data=json.dumps({"rating": 1, "feedback": "Approved in review-memory-candidates"}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10):
+            return True
+    except (urllib.error.URLError, urllib.error.HTTPError):
+        return False
 
 lines = [l for l in candidates_path.read_text(encoding="utf-8").splitlines() if l.strip()]
 remaining = []
@@ -712,8 +747,12 @@ for idx, line in enumerate(lines, start=1):
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         if resp.status in (200, 201):
+            created = json.loads(resp.read().decode("utf-8") or "{}")
             promoted += 1
             print(f"Promoted with tags: {final_tags}")
+            content_hash = created.get("content_hash")
+            if not (content_hash and rate_approved(content_hash)):
+                print("Warning: could not record your approval as a quality rating.", file=sys.stderr)
 
 if remaining:
     candidates_path.write_text("\n".join(remaining) + "\n", encoding="utf-8")
@@ -745,6 +784,10 @@ Environment="MCP_MEMORY_STORAGE_BACKEND=sqlite_vec"
 Environment="MCP_MEMORY_SQLITE_PATH=${DATA_DIR}/sqlite_vec.db"
 Environment="MCP_HTTP_HOST=${MEMORY_HOST}"
 Environment="MCP_HTTP_PORT=${MEMORY_PORT}"
+# Score memories on their own content. The default ms-marco model is a
+# query-relevance cross-encoder and is skipped when there is no query.
+Environment="MCP_QUALITY_AI_PROVIDER=local"
+Environment="MCP_QUALITY_LOCAL_MODEL=nvidia-quality-classifier-deberta"
 ExecStart=${MEMORY_BIN} server --http
 Restart=on-failure
 RestartSec=5
@@ -893,6 +936,7 @@ Every memory written MUST include one tag from each mandatory namespace plus top
 - Write concise, self-contained statements including **both** the decision and the **rationale** (*"Use X instead of Y because Z"*).
 - **DO NOT store:** Raw stack traces, transient compiler/test errors, unverified debugging hypotheses, or chat transcripts.
 - **Confirmation Gate:** Never silently write `tier:profile`, `tier:semantic`, or `tier:procedural` memories mid-task. Propose the exact text and tags first and write only after explicit user confirmation.
+- **Rate Approved Writes:** After writing a memory the user approved, rate it thumbs-up (`memory_quality` with `action: rate`, `rating: 1`), because the local quality classifier scores terse technical notes low and the user's rating outweighs it.
 {END_MARKER}"""
 
 for md_path_str in sys.argv[1:]:
@@ -949,10 +993,25 @@ for item in memories:
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            pass
+            content_hash = json.loads(resp.read().decode("utf-8") or "{}").get("content_hash")
     except urllib.error.HTTPError as err:
         if err.code != 409:
             print(f"Warning: Seed returned HTTP {err.code}", file=sys.stderr)
+        continue
+    # Seeds are the user's chosen defaults: rate them up so the local quality
+    # classifier, which scores terse notes low, does not mark them low quality.
+    if content_hash:
+        rate_req = urllib.request.Request(
+            api_url.rsplit("/api/memories", 1)[0] + f"/api/quality/memories/{content_hash}/rate",
+            data=json.dumps({"rating": 1, "feedback": "Installer seed chosen by the user"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(rate_req, timeout=10):
+                pass
+        except urllib.error.URLError as err:
+            print(f"Warning: could not rate seed memory: {err}", file=sys.stderr)
 PYEOF
     systemctl --user start mcp-memory-backup.service || true
 else
