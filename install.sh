@@ -27,8 +27,9 @@ CLAUDE_SETTINGS="${CLAUDE_DIR}/settings.json"
 CLAUDE_MD="${CLAUDE_DIR}/CLAUDE.md"
 
 GEMINI_DIR="${HOME}/.gemini"
-AGY_CONFIG_DIR="${GEMINI_DIR}/antigravity-cli"
+AGY_CONFIG_DIR="${GEMINI_DIR}/config"
 AGY_CONFIG="${AGY_CONFIG_DIR}/mcp_config.json"
+AGY_LEGACY_CONFIG="${GEMINI_DIR}/antigravity-cli/mcp_config.json"
 GEMINI_MD="${GEMINI_DIR}/GEMINI.md"
 
 GIT_IGNORE_GLOBAL="${HOME}/.config/git/ignore"
@@ -839,14 +840,14 @@ done
 
 printf "==> [5/7] Registering MCP servers and Claude hooks in JSON configs...\n"
 
-"${PY_EXEC}" - "${CLAUDE_CONFIG}" "${CLAUDE_SETTINGS}" "${AGY_CONFIG}" "${MEMORY_BASE_URL}/mcp" "${BIN_DIR}" <<'PYEOF'
+"${PY_EXEC}" - "${CLAUDE_CONFIG}" "${CLAUDE_SETTINGS}" "${AGY_CONFIG}" "${AGY_LEGACY_CONFIG}" "${MEMORY_BASE_URL}/mcp" "${BIN_DIR}" <<'PYEOF'
 import json
 import os
 import shutil
 import sys
 from datetime import datetime
 
-claude_cfg_path, claude_settings_path, agy_cfg_path, mcp_url, bin_dir = sys.argv[1:6]
+claude_cfg_path, claude_settings_path, agy_cfg_path, agy_legacy_cfg_path, mcp_url, bin_dir = sys.argv[1:7]
 
 def load_json_with_backup(filepath):
     if os.path.exists(filepath):
@@ -873,14 +874,26 @@ claude_cfg["mcpServers"]["shared-memory"] = {
 }
 save_json(claude_cfg_path, claude_cfg)
 
-# 2. ~/.gemini/antigravity-cli/mcp_config.json
+# 2. ~/.gemini/config/mcp_config.json
 agy_cfg = load_json_with_backup(agy_cfg_path)
 agy_cfg.setdefault("mcpServers", {})
 agy_cfg["mcpServers"]["shared-memory"] = {
+    "disabled": False,
     "serverUrl": mcp_url,
     "headers": {"X-Agent-ID": "antigravity-cli"},
 }
 save_json(agy_cfg_path, agy_cfg)
+
+# 2b. Remove stale shared-memory entry from legacy ~/.gemini/antigravity-cli/mcp_config.json
+if os.path.exists(agy_legacy_cfg_path):
+    with open(agy_legacy_cfg_path, "r", encoding="utf-8") as f:
+        legacy_raw = f.read().strip()
+    if legacy_raw:
+        legacy_cfg = json.loads(legacy_raw)
+        if isinstance(legacy_cfg.get("mcpServers"), dict) and "shared-memory" in legacy_cfg["mcpServers"]:
+            load_json_with_backup(agy_legacy_cfg_path)
+            legacy_cfg["mcpServers"].pop("shared-memory", None)
+            save_json(agy_legacy_cfg_path, legacy_cfg)
 
 # 3. ~/.claude/settings.json (SessionStart + SessionEnd hooks)
 settings = load_json_with_backup(claude_settings_path)

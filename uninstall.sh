@@ -31,7 +31,8 @@ SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
 CLAUDE_CONFIG="${HOME}/.claude.json"
 CLAUDE_SETTINGS="${HOME}/.claude/settings.json"
 CLAUDE_MD="${HOME}/.claude/CLAUDE.md"
-AGY_CONFIG="${HOME}/.gemini/antigravity-cli/mcp_config.json"
+AGY_CONFIG="${HOME}/.gemini/config/mcp_config.json"
+AGY_LEGACY_CONFIG="${HOME}/.gemini/antigravity-cli/mcp_config.json"
 GEMINI_MD="${HOME}/.gemini/GEMINI.md"
 
 printf "==> [1/4] Stopping and removing systemd user units...\n"
@@ -58,7 +59,7 @@ fi
 
 printf "==> [3/4] Cleaning MCP entries, hooks, and instruction blocks...\n"
 if command -v python3 >/dev/null 2>&1; then
-    python3 - "${CLAUDE_CONFIG}" "${CLAUDE_SETTINGS}" "${AGY_CONFIG}" "${CLAUDE_MD}" "${GEMINI_MD}" "${BIN_DIR}" <<'PYEOF'
+    python3 - "${CLAUDE_CONFIG}" "${CLAUDE_SETTINGS}" "${AGY_CONFIG}" "${AGY_LEGACY_CONFIG}" "${CLAUDE_MD}" "${GEMINI_MD}" "${BIN_DIR}" <<'PYEOF'
 import json
 import os
 import shutil
@@ -66,25 +67,25 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-claude_cfg_path, claude_settings_path, agy_cfg_path, claude_md_path, gemini_md_path, bin_dir = sys.argv[1:7]
+claude_cfg_path, claude_settings_path, agy_cfg_path, agy_legacy_cfg_path, claude_md_path, gemini_md_path, bin_dir = sys.argv[1:8]
 
 def backup_file(path_str):
     if os.path.exists(path_str):
         shutil.copy2(path_str, f"{path_str}.uninstall.bak.{datetime.now().strftime('%Y%m%d%H%M%S')}")
 
 # Clean mcpServers["shared-memory"]
-for cfg_path in [claude_cfg_path, agy_cfg_path]:
+for cfg_path in [claude_cfg_path, agy_cfg_path, agy_legacy_cfg_path]:
     if os.path.exists(cfg_path):
-        backup_file(cfg_path)
         with open(cfg_path, "r", encoding="utf-8") as f:
             raw = f.read().strip()
         if raw:
             data = json.loads(raw)
-            if isinstance(data.get("mcpServers"), dict):
+            if isinstance(data.get("mcpServers"), dict) and "shared-memory" in data["mcpServers"]:
+                backup_file(cfg_path)
                 data["mcpServers"].pop("shared-memory", None)
-            with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-                f.write("\n")
+                with open(cfg_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2)
+                    f.write("\n")
 
 # Clean Claude hooks
 if os.path.exists(claude_settings_path):

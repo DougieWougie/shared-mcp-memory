@@ -1,7 +1,9 @@
 import json
 import os
 import sqlite3
+import stat
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -489,3 +491,151 @@ def test_importer_dry_run_writes_nothing(tmp_path, mock_memory_server):
     assert res.returncode == 0, res.stderr
     assert handler.store == []
     assert "note:a-note" in res.stdout
+
+
+INSTALLER = Path(__file__).resolve().parent / "install.sh"
+UNINSTALLER = Path(__file__).resolve().parent / "uninstall.sh"
+
+
+def _write_exec(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+
+
+def test_install_configures_agy_mcp_at_gemini_config_and_cleans_legacy(tmp_path):
+    home = tmp_path / "home"
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir(parents=True)
+
+    _write_exec(
+        stub_bin / "uv",
+        f"""#!/bin/sh
+if [ "${{1:-}}" = "tool" ]; then
+    mkdir -p "${{HOME}}/.local/bin" "${{HOME}}/.local/share/uv/tools/mcp-memory-service/bin"
+    printf '#!/bin/sh\\nexit 0\\n' > "${{HOME}}/.local/bin/memory"
+    chmod +x "${{HOME}}/.local/bin/memory"
+    ln -sf {sys.executable} "${{HOME}}/.local/share/uv/tools/mcp-memory-service/bin/python"
+fi
+exit 0
+""",
+    )
+    _write_exec(stub_bin / "systemctl", "#!/bin/sh\nexit 0\n")
+    _write_exec(stub_bin / "curl", "#!/bin/sh\nexit 0\n")
+
+    agy_cfg = home / ".gemini" / "config" / "mcp_config.json"
+    agy_cfg.parent.mkdir(parents=True, exist_ok=True)
+    agy_cfg.write_text("", encoding="utf-8")
+
+    legacy_cfg = home / ".gemini" / "antigravity-cli" / "mcp_config.json"
+    legacy_cfg.parent.mkdir(parents=True, exist_ok=True)
+    legacy_cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "shared-memory": {"serverUrl": "http://127.0.0.1:8000/mcp"},
+                    "other-legacy": {"command": "echo"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+
+    res = subprocess.run(
+        ["sh", str(INSTALLER), "--no-seed"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+
+    assert agy_cfg.exists()
+    agy_data = json.loads(agy_cfg.read_text(encoding="utf-8"))
+    assert agy_data["mcpServers"]["shared-memory"] == {
+        "disabled": False,
+        "serverUrl": "http://127.0.0.1:8000/mcp",
+        "headers": {"X-Agent-ID": "antigravity-cli"},
+    }
+
+    legacy_data = json.loads(legacy_cfg.read_text(encoding="utf-8"))
+    assert "shared-memory" not in legacy_data.get("mcpServers", {})
+    assert legacy_data["mcpServers"]["other-legacy"] == {"command": "echo"}
+
+
+def test_uninstall_removes_shared_memory_from_agy_config_and_legacy_path(tmp_path):
+    home = tmp_path / "home"
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir(parents=True)
+
+    _write_exec(stub_bin / "systemctl", "#!/bin/sh\nexit 0\n")
+    _write_exec(stub_bin / "uv", "#!/bin/sh\nexit 0\n")
+
+    claude_cfg = home / ".claude.json"
+    claude_cfg.parent.mkdir(parents=True, exist_ok=True)
+    claude_cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "shared-memory": {"type": "http", "url": "http://127.0.0.1:8000/mcp"},
+                    "other-claude": {"command": "echo"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    agy_cfg = home / ".gemini" / "config" / "mcp_config.json"
+    agy_cfg.parent.mkdir(parents=True, exist_ok=True)
+    agy_cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "shared-memory": {"disabled": False, "serverUrl": "http://127.0.0.1:8000/mcp"},
+                    "other-agy": {"command": "echo"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    legacy_cfg = home / ".gemini" / "antigravity-cli" / "mcp_config.json"
+    legacy_cfg.parent.mkdir(parents=True, exist_ok=True)
+    legacy_cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "shared-memory": {"serverUrl": "http://127.0.0.1:8000/mcp"},
+                    "other-legacy": {"command": "echo"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+
+    res = subprocess.run(
+        ["sh", str(UNINSTALLER)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+
+    claude_data = json.loads(claude_cfg.read_text(encoding="utf-8"))
+    assert "shared-memory" not in claude_data["mcpServers"]
+    assert claude_data["mcpServers"]["other-claude"] == {"command": "echo"}
+
+    agy_data = json.loads(agy_cfg.read_text(encoding="utf-8"))
+    assert "shared-memory" not in agy_data["mcpServers"]
+    assert agy_data["mcpServers"]["other-agy"] == {"command": "echo"}
+
+    legacy_data = json.loads(legacy_cfg.read_text(encoding="utf-8"))
+    assert "shared-memory" not in legacy_data["mcpServers"]
+    assert legacy_data["mcpServers"]["other-legacy"] == {"command": "echo"}
