@@ -143,6 +143,7 @@ if ! curl -fsS --max-time 2 "${API_BASE}/api/health" >/dev/null 2>&1; then
     cat > "${CONTEXT_FILE}" <<PLACEHOLDER
 <!-- Shared Memory Service offline at session start -->
 PLACEHOLDER
+    cat "${CONTEXT_FILE}"
     exit 0
 fi
 
@@ -210,11 +211,25 @@ lines = [
 if not merged:
     lines.append("_No active global or project memories found._")
 else:
+    # Claude Code truncates hook output over 10,000 characters to a short preview,
+    # so leave room and drop what does not fit (project records are added first).
+    size = len("\n".join(lines))
+    omitted = 0
     for scope_label, tier, content in merged:
-        lines.append(f"- **[{scope_label} | {tier}]** {content}")
+        line = f"- **[{scope_label} | {tier}]** {content}"
+        if size + len(line) + 1 > 9500:
+            omitted += 1
+            continue
+        lines.append(line)
+        size += len(line) + 1
+    if omitted:
+        lines.append(f"_{omitted} records omitted for size; search `shared-memory` for them._")
 
 out_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 PYEOF
+
+# SessionStart hook stdout is what puts the memories into the session.
+cat "${CONTEXT_FILE}"
 EOF
 
 # --- Utility 2: agy-mem launcher ---
@@ -222,7 +237,7 @@ cat > "${BIN_DIR}/agy-mem" <<'EOF'
 #!/bin/sh
 set -eu
 
-"${HOME}/.local/bin/sync-shared-memory-context"
+"${HOME}/.local/bin/sync-shared-memory-context" >/dev/null
 exec agy "$@"
 EOF
 
@@ -952,16 +967,24 @@ Every memory written MUST include one tag from each mandatory namespace plus top
 - **Rate Approved Writes:** After writing a memory the user approved, rate it thumbs-up (`memory_quality` with `action: rate`, `rating: 1`), because the local quality classifier scores terse technical notes low and the user's rating outweighs it.
 {END_MARKER}"""
 
-for md_path_str in sys.argv[1:]:
+# Claude Code resolves @imports against ~/.claude, not the project, so its copy
+# relies on the SessionStart hook printing the memory context instead.
+CLAUDE_BLOCK = BLOCK.replace("@.ai-context/memory-context.md\n\n", "", 1).replace(
+    "- **Imported Context:** Treat `@.ai-context/memory-context.md` above as",
+    '- **Injected Context:** A `SessionStart` hook prints the "Active Shared Memory Context" into the session. Treat it as',
+)
+
+for index, md_path_str in enumerate(sys.argv[1:]):
+    block = CLAUDE_BLOCK if index == 0 else BLOCK
     md_path = Path(md_path_str)
     existing = md_path.read_text(encoding="utf-8") if md_path.exists() else ""
     if START_MARKER in existing and END_MARKER in existing:
         before = existing.split(START_MARKER)[0].rstrip()
         after = existing.split(END_MARKER)[1].lstrip()
-        updated = "\n\n".join(part for part in [before, BLOCK, after] if part) + "\n"
+        updated = "\n\n".join(part for part in [before, block, after] if part) + "\n"
     else:
         prefix = existing.rstrip()
-        updated = (f"{prefix}\n\n{BLOCK}\n" if prefix else f"{BLOCK}\n")
+        updated = (f"{prefix}\n\n{block}\n" if prefix else f"{block}\n")
     md_path.write_text(updated, encoding="utf-8")
 PYEOF
 
