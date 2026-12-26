@@ -51,7 +51,8 @@ rm -f "${BIN_DIR}/sync-shared-memory-context" \
       "${BIN_DIR}/backup-mcp-memory" \
       "${BIN_DIR}/restore-mcp-memory" \
       "${BIN_DIR}/claude-harvest-stage" \
-      "${BIN_DIR}/review-memory-candidates"
+      "${BIN_DIR}/review-memory-candidates" \
+      "${BIN_DIR}/harvest-gemini-history"
 
 if command -v uv >/dev/null 2>&1; then
     uv tool uninstall mcp-memory-service 2>/dev/null || true

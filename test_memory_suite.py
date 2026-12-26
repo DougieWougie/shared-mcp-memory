@@ -20,6 +20,7 @@ class MockMemoryHandler(BaseHTTPRequestHandler):
     store = []
     harvest_candidates = []
     ratings = {}
+    semantic_results = None
     fail_health = False
 
     def log_message(self, format, *args):
@@ -94,6 +95,37 @@ class MockMemoryHandler(BaseHTTPRequestHandler):
                 },
             )
 
+        elif self.path == "/api/search":
+            import re as _re
+            query = data.get("query", "")
+            threshold = data.get("similarity_threshold")
+            n_results = int(data.get("n_results", 10))
+            if self.semantic_results is not None:
+                raw_results = self.semantic_results(query) if callable(self.semantic_results) else list(self.semantic_results)
+                results = [
+                    r for r in raw_results
+                    if threshold is None or r.get("similarity_score", 0.0) >= threshold
+                ][:n_results]
+            else:
+                q_tokens = set(_re.findall(r"[a-z0-9]+", query.lower()))
+                scored = []
+                for m in self.store:
+                    m_tokens = set(_re.findall(r"[a-z0-9]+", m.get("content", "").lower()))
+                    score = (len(q_tokens & m_tokens) / len(q_tokens | m_tokens)) if (q_tokens and m_tokens) else 0.0
+                    if score > 0 and (threshold is None or score >= threshold):
+                        scored.append({"memory": m, "similarity_score": round(score, 4)})
+                scored.sort(key=lambda r: r["similarity_score"], reverse=True)
+                results = scored[:n_results]
+            self._send_json(
+                200,
+                {
+                    "results": results,
+                    "total_found": len(results),
+                    "query": query,
+                    "search_type": "semantic",
+                },
+            )
+
         elif self.path == "/api/harvest":
             self._send_json(200, {"candidates": self.harvest_candidates})
 
@@ -106,6 +138,7 @@ def mock_memory_server():
     MockMemoryHandler.store = []
     MockMemoryHandler.harvest_candidates = []
     MockMemoryHandler.ratings = {}
+    MockMemoryHandler.semantic_results = None
     MockMemoryHandler.fail_health = False
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), MockMemoryHandler)
@@ -639,3 +672,722 @@ def test_uninstall_removes_shared_memory_from_agy_config_and_legacy_path(tmp_pat
     legacy_data = json.loads(legacy_cfg.read_text(encoding="utf-8"))
     assert "shared-memory" not in legacy_data["mcpServers"]
     assert legacy_data["mcpServers"]["other-legacy"] == {"command": "echo"}
+
+
+GEMINI_HARVESTER = Path(__file__).resolve().parent / "harvest_gemini.sh"
+
+
+def _run_gemini_harvester(*args, env=None):
+    return subprocess.run(
+        ["sh", str(GEMINI_HARVESTER), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_gemini_harvester_exists_executable_and_posix():
+    assert GEMINI_HARVESTER.exists(), f"Missing harvester script: {GEMINI_HARVESTER}"
+    assert os.access(GEMINI_HARVESTER, os.X_OK), f"Script not executable: {GEMINI_HARVESTER}"
+    first_line = GEMINI_HARVESTER.read_text(encoding="utf-8").splitlines()[0]
+    assert first_line == "#!/bin/sh", f"Expected #!/bin/sh, got {first_line}"
+
+
+def test_gemini_harvest_antigravity_extracts_and_infers_project_scope(tmp_path, mock_memory_server):
+    base_url, handler = mock_memory_server
+    repo_dir = tmp_path / "repos" / "Demo-App"
+    repo_dir.mkdir(parents=True)
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    target_file = repo_dir / "app.py"
+    target_file.write_text("print('hi')\n", encoding="utf-8")
+
+    brain_dir = tmp_path / "brain"
+    logs_dir = brain_dir / "conv-1" / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+
+    # transcript.jsonl has noise that must NOT be selected when transcript_full.jsonl exists.
+    (logs_dir / "transcript.jsonl").write_text(
+        json.dumps(
+            {
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-20T10:00:00Z",
+                "content": "<USER_REQUEST>Always use truncated_marker instead of real_config in tests.</USER_REQUEST>",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    full_events = [
+        {
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "created_at": "2026-12-20T10:00:00Z",
+            "content": (
+                "<USER_REQUEST>\n"
+                "Going forward, always use Podman instead of Docker for local containers.\n"
+                "</USER_REQUEST>\n"
+                "<ADDITIONAL_METADATA>\n"
+                "The current local time is: 2026-12-20T10:00:00Z.\n"
+                "</ADDITIONAL_METADATA>\n"
+                "<USER_SETTINGS_CHANGE>\n"
+                "Model changed.\n"
+                "</USER_SETTINGS_CHANGE>"
+            ),
+        },
+        {
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T10:00:05Z",
+            "tool_calls": [
+                {"name": "read_file", "args": {"Path": json.dumps(str(target_file))}},
+            ],
+        },
+        {
+            "source": "MODEL",
+            "type": "GENERIC",
+            "created_at": "2026-12-20T10:00:06Z",
+            "content": "We decided to use fake_tool_output instead of real_tool because GENERIC output should be ignored.",
+        },
+        {
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T10:00:10Z",
+            "thinking": "The root cause was thinking-only secret that must never be staged.",
+            "content": (
+                "We decided to use SQLite WAL mode instead of DELETE journaling because concurrent readers were blocking.\n"
+                "The root cause was a missing timeout on the connection pool.\n"
+                "```sh\n"
+                "# always use magic_hack inside code fences\n"
+                "```\n"
+            ),
+        },
+    ]
+    (logs_dir / "transcript_full.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in full_events) + "\n",
+        encoding="utf-8",
+    )
+
+    staging_dir = tmp_path / "staging"
+    res = _run_gemini_harvester(
+        "--source", "antigravity",
+        "--agy-dir", str(brain_dir),
+        "--staging-dir", str(staging_dir),
+        "--url", base_url,
+    )
+    assert res.returncode == 0, res.stderr
+    assert handler.store == []
+
+    candidates_file = staging_dir / "candidates.jsonl"
+    assert candidates_file.exists(), res.stdout
+    items = [json.loads(line) for line in candidates_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(items) >= 2, items
+
+    joined = "\n".join(item["content"] for item in items)
+    for forbidden in ("<USER_REQUEST>", "<ADDITIONAL_METADATA>", "thinking-only", "fake_tool_output", "GENERIC", "magic_hack", "truncated_marker"):
+        assert forbidden not in joined, f"Unexpected text {forbidden!r} in staged candidates: {joined}"
+
+    assert "Podman" in joined
+    assert "SQLite WAL mode" in joined
+    assert "missing timeout" in joined
+
+    tiers = {item["suggested_tier"] for item in items}
+    assert "tier:semantic" in tiers
+    assert ("tier:episodic" in tiers) or ("tier:profile" in tiers)
+
+    for item in items:
+        assert item["source"] == "antigravity-cli"
+        assert item["suggested_scope"] == "scope:project:demo-app"
+        assert "gemini-harvest" in item["suggested_tags"]
+        assert "source:antigravity-cli" in item["suggested_tags"]
+
+
+def test_gemini_harvest_gemini_cli_json_and_jsonl(tmp_path):
+    repo_dir = tmp_path / "work" / "api-svc"
+    repo_dir.mkdir(parents=True)
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+    gemini_tmp = tmp_path / "gemini_tmp"
+    proj_a = gemini_tmp / "0123456789abcdef0123456789abcdef"
+    (proj_a / "chats").mkdir(parents=True)
+    (proj_a / ".project_root").write_text(str(repo_dir) + "\n", encoding="utf-8")
+    (proj_a / "chats" / "session-1.json").write_text(
+        json.dumps(
+            {
+                "sessionId": "cli-sess-1",
+                "startTime": "2026-12-18T09:00:00Z",
+                "messages": [
+                    {
+                        "type": "user",
+                        "timestamp": "2026-12-18T09:00:00Z",
+                        "content": "Always use Pydantic v2 models for request validation in this API.",
+                    },
+                    {
+                        "type": "error",
+                        "timestamp": "2026-12-18T09:00:01Z",
+                        "content": "The root cause was an ignored_cli_error message.",
+                    },
+                    {
+                        "type": "gemini",
+                        "timestamp": "2026-12-18T09:00:05Z",
+                        "content": [
+                            {"text": "We decided to use httpx instead of requests because async endpoints need non-blocking IO."}
+                        ],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proj_b = gemini_tmp / "my-notes-tool"
+    (proj_b / "chats").mkdir(parents=True)
+    jsonl_events = [
+        {
+            "role": "user",
+            "timestamp": "2026-12-19T12:00:00Z",
+            "parts": [{"text": "I prefer pytest fixtures over unittest classes for testing."}],
+        },
+        {
+            "role": "model",
+            "timestamp": "2026-12-19T12:00:05Z",
+            "parts": [
+                {"thought": True, "text": "The root cause was a thought_only_cli leak."},
+                {"text": "The fix was enabling UTF-8 mode when reading Markdown notes."},
+            ],
+        },
+    ]
+    (proj_b / "chats" / "session-2.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in jsonl_events) + "\n",
+        encoding="utf-8",
+    )
+
+    staging_dir = tmp_path / "staging"
+    res = _run_gemini_harvester(
+        "--source", "gemini-cli",
+        "--gemini-cli-dir", str(gemini_tmp),
+        "--staging-dir", str(staging_dir),
+        "--offline",
+    )
+    assert res.returncode == 0, res.stderr
+
+    items = [json.loads(line) for line in (staging_dir / "candidates.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    joined = "\n".join(item["content"] for item in items)
+    assert "ignored_cli_error" not in joined
+    assert "thought_only_cli" not in joined
+    assert "httpx" in joined
+    assert "UTF-8 mode" in joined
+
+    scopes_by_text = [(item["suggested_scope"], item["content"], item["source"]) for item in items]
+    assert any(s == "scope:project:api-svc" and "httpx" in c and src == "gemini-cli" for s, c, src in scopes_by_text)
+    assert any(s == "scope:project:my-notes-tool" and "UTF-8 mode" in c and src == "gemini-cli" for s, c, src in scopes_by_text)
+
+
+def test_gemini_harvest_takeout_json_html_and_zip(tmp_path):
+    import zipfile
+
+    # 1. MyActivity.json (newest-first, mixed safeHtmlItem list and str, plus non-Gemini entry)
+    json_path = tmp_path / "MyActivity.json"
+    json_path.write_text(
+        json.dumps(
+            [
+                {
+                    "header": "YouTube",
+                    "title": "Watched video about something",
+                    "time": "2026-12-22T11:00:00.000Z",
+                    "products": ["YouTube"],
+                    "safeHtmlItem": [{"html": "<p>We decided to use youtube_noise instead of real_choice because noise.</p>"}],
+                },
+                {
+                    "header": "Gemini Apps",
+                    "title": "Prompted : Remember to use UK English spelling in reports.",
+                    "titleUrl": "https://gemini.google.com/app/c/conv123",
+                    "time": "2026-12-22T10:05:00.000Z",
+                    "products": ["Gemini Apps"],
+                    "safeHtmlItem": [
+                        {"html": "<p>We decided to use FastAPI instead of Flask because async handlers scale better.</p>"}
+                    ],
+                },
+                {
+                    "header": "Gemini Apps",
+                    "title": "Prompted How do I fix the deploy?",
+                    "details": [{"url": "https://gemini.google.com/app/conv456"}],
+                    "time": "2026-12-21T08:00:00.000Z",
+                    "products": ["Gemini Apps"],
+                    "safeHtmlItem": "<div><p>The root cause was a stale TLS certificate in the proxy container.</p></div>",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    staging_json = tmp_path / "staging_json"
+    res = _run_gemini_harvester(
+        "--source", "takeout",
+        "--takeout", str(json_path),
+        "--staging-dir", str(staging_json),
+        "--offline",
+    )
+    assert res.returncode == 0, res.stderr
+    json_items = [json.loads(line) for line in (staging_json / "candidates.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    joined_json = "\n".join(i["content"] for i in json_items)
+    assert "youtube_noise" not in joined_json
+    assert "<p>" not in joined_json and "<div>" not in joined_json
+    assert "Prompted" not in joined_json
+    assert "FastAPI" in joined_json
+    assert "stale TLS certificate" in joined_json
+    assert all(i["suggested_scope"] == "scope:global" and i["source"] == "gemini-takeout" for i in json_items)
+
+    # 2. MyActivity.html
+    html_path = tmp_path / "MyActivity.html"
+    html_path.write_text(
+        """<html><body>
+        <div class="outer-cell">
+          <div class="header-cell">Gemini Apps</div>
+          <div class="content-cell">Prompted Always use UK English spelling in documentation.<br>Dec 12, 2026, 10:00:00 AM GMT<br><p>Understood. The root cause was a US locale fallback in the linter config.</p></div>
+          <div class="content-cell mdl-typography--caption">Products:<br>&emsp;Gemini Apps</div>
+        </div>
+        </body></html>""",
+        encoding="utf-8",
+    )
+    staging_html = tmp_path / "staging_html"
+    res = _run_gemini_harvester(
+        "--source", "takeout",
+        "--takeout", str(html_path),
+        "--staging-dir", str(staging_html),
+        "--offline",
+    )
+    assert res.returncode == 0, res.stderr
+    html_items = [json.loads(line) for line in (staging_html / "candidates.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    joined_html = "\n".join(i["content"] for i in html_items)
+    assert "Prompted" not in joined_html
+    assert "<p>" not in joined_html
+    assert "UK English spelling" in joined_html
+    assert "US locale fallback" in joined_html
+    assert all(i["suggested_scope"] == "scope:global" and i["source"] == "gemini-takeout" for i in html_items)
+
+    # 3. takeout.zip containing Takeout/My Activity/Gemini Apps/MyActivity.json
+    zip_path = tmp_path / "takeout.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr(
+            "Takeout/My Activity/Gemini Apps/MyActivity.json",
+            json.dumps(
+                [
+                    {
+                        "header": "Gemini Apps",
+                        "title": "Prompted : What happened to the backup job?",
+                        "titleUrl": "https://gemini.google.com/app/c/zipconv1",
+                        "time": "2026-12-23T09:00:00.000Z",
+                        "products": ["Gemini Apps"],
+                        "safeHtmlItem": [
+                            {"html": "<p>The issue was a missing read permission on the archive directory.</p>"}
+                        ],
+                    }
+                ]
+            ),
+        )
+    staging_zip = tmp_path / "staging_zip"
+    res = _run_gemini_harvester(
+        "--source", "takeout",
+        "--takeout", str(zip_path),
+        "--staging-dir", str(staging_zip),
+        "--offline",
+    )
+    assert res.returncode == 0, res.stderr
+    zip_items = [json.loads(line) for line in (staging_zip / "candidates.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any("missing read permission" in i["content"] for i in zip_items)
+    assert all(i["suggested_scope"] == "scope:global" and i["source"] == "gemini-takeout" for i in zip_items)
+
+
+def test_gemini_harvest_filters_noise_stack_traces_meta_and_flags(tmp_path):
+    brain_dir = tmp_path / "brain"
+
+    old_logs = brain_dir / "old-conv" / ".system_generated" / "logs"
+    old_logs.mkdir(parents=True)
+    (old_logs / "transcript.jsonl").write_text(
+        json.dumps(
+            {
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2025-06-01T10:00:00Z",
+                "content": "We decided to use old_2025_choice instead of something else because it was 2025.",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    new_logs = brain_dir / "new-conv" / ".system_generated" / "logs"
+    new_logs.mkdir(parents=True)
+    events = [
+        {
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-01T10:00:00Z",
+            "content": (
+                "Traceback (most recent call last):\n"
+                '  File "/tmp/x.py", line 10, in main\n'
+                "ValueError: the error was bad_stack_trace"
+            ),
+        },
+        {
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-01T10:01:00Z",
+            "content": "In PatternExtractor, the harvest pipeline calls the rewriter so the root cause was meta_noise.",
+        },
+        {
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-01T10:02:00Z",
+            "content": "Always use X.",
+        },
+        {
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-01T10:03:00Z",
+            "content": "We decided to use systemd user timers instead of cron because Persistent=true catches missed runs.",
+        },
+    ]
+    (new_logs / "transcript.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    staging_dir = tmp_path / "staging"
+    res = _run_gemini_harvester(
+        "--source", "antigravity",
+        "--agy-dir", str(brain_dir),
+        "--staging-dir", str(staging_dir),
+        "--since", "2026-01-01",
+        "--scope", "scope:project:custom",
+        "--offline",
+    )
+    assert res.returncode == 0, res.stderr
+
+    items = [json.loads(line) for line in (staging_dir / "candidates.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(items) == 1, items
+    assert "systemd user timers" in items[0]["content"]
+    assert items[0]["suggested_scope"] == "scope:project:custom"
+    joined = items[0]["content"]
+    for noise in ("old_2025_choice", "bad_stack_trace", "meta_noise"):
+        assert noise not in joined
+
+
+def test_gemini_harvest_idempotent_dry_run_force_and_store_dedup(tmp_path, mock_memory_server):
+    base_url, handler = mock_memory_server
+    already_text = "We decided to use PostgreSQL instead of MySQL because JSONB indexing is stronger."
+    fresh_text = "The root cause was an expired API token in the systemd environment file."
+    handler.store.append(
+        {
+            "content_hash": "existing_1",
+            "content": already_text,
+            "tags": ["tier:semantic", "scope:global", "status:active"],
+        }
+    )
+
+    brain_dir = tmp_path / "brain"
+    logs_dir = brain_dir / "conv-dedup" / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    events = [
+        {
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-10T10:00:00Z",
+            "content": already_text,
+        },
+        {
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-10T10:01:00Z",
+            "content": fresh_text,
+        },
+    ]
+    (logs_dir / "transcript.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    staging_dir = tmp_path / "staging"
+    common = [
+        "--source", "antigravity",
+        "--agy-dir", str(brain_dir),
+        "--staging-dir", str(staging_dir),
+        "--url", base_url,
+    ]
+
+    # Dry run writes nothing
+    res = _run_gemini_harvester(*common, "--dry-run")
+    assert res.returncode == 0, res.stderr
+    assert not (staging_dir / "candidates.jsonl").exists()
+    assert not (staging_dir / "gemini-harvest-state.json").exists()
+    assert "expired API token" in res.stdout
+
+    # Normal run skips stored memory, stages fresh candidate, records state
+    res = _run_gemini_harvester(*common)
+    assert res.returncode == 0, res.stderr
+    items = [json.loads(line) for line in (staging_dir / "candidates.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(items) == 1
+    assert "expired API token" in items[0]["content"]
+    assert (staging_dir / "gemini-harvest-state.json").exists()
+
+    # Simulate user discarding candidates; re-run without --force must not resurrect
+    (staging_dir / "candidates.jsonl").unlink()
+    res = _run_gemini_harvester(*common)
+    assert res.returncode == 0, res.stderr
+    assert not (staging_dir / "candidates.jsonl").exists()
+
+    # Re-run with --force re-scans and stages again
+    res = _run_gemini_harvester(*common, "--force")
+    assert res.returncode == 0, res.stderr
+    items = [json.loads(line) for line in (staging_dir / "candidates.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(items) == 1
+    assert "expired API token" in items[0]["content"]
+
+
+def test_install_and_uninstall_manage_gemini_harvester_and_review_defaults(tmp_path, mock_memory_server):
+    base_url, handler = mock_memory_server
+    home = tmp_path / "home"
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir(parents=True)
+
+    _write_exec(
+        stub_bin / "uv",
+        f"""#!/bin/sh
+if [ "${{1:-}}" = "tool" ]; then
+    mkdir -p "${{HOME}}/.local/bin" "${{HOME}}/.local/share/uv/tools/mcp-memory-service/bin"
+    printf '#!/bin/sh\\nexit 0\\n' > "${{HOME}}/.local/bin/memory"
+    chmod +x "${{HOME}}/.local/bin/memory"
+    ln -sf {sys.executable} "${{HOME}}/.local/share/uv/tools/mcp-memory-service/bin/python"
+fi
+exit 0
+""",
+    )
+    _write_exec(stub_bin / "systemctl", "#!/bin/sh\nexit 0\n")
+    _write_exec(stub_bin / "curl", "#!/bin/sh\nexit 0\n")
+
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+
+    res = subprocess.run(["sh", str(INSTALLER), "--no-seed"], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+    installed_harvester = home / ".local" / "bin" / "harvest-gemini-history"
+    assert installed_harvester.exists()
+    assert os.access(installed_harvester, os.X_OK)
+    assert installed_harvester.read_text(encoding="utf-8").splitlines()[0] == "#!/bin/sh"
+
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    (staging_dir / "candidates.jsonl").write_text(
+        json.dumps(
+            {
+                "source": "antigravity-cli",
+                "project": "demo-app",
+                "suggested_scope": "scope:project:demo-app",
+                "suggested_tier": "tier:episodic",
+                "suggested_tags": ["gemini-harvest", "source:antigravity-cli", "harvest:bug"],
+                "content": "The root cause was a missing timeout on the connection pool.",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    review_env = env.copy()
+    review_env["MCP_MEMORY_URL"] = base_url
+    review_env["MCP_MEMORY_STAGING_DIR"] = str(staging_dir)
+
+    res = subprocess.run(
+        [str(home / ".local" / "bin" / "review-memory-candidates")],
+        input="a\n\n\n\n",
+        env=review_env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    assert len(handler.store) == 1
+    stored = handler.store[0]
+    assert "tier:episodic" in stored["tags"]
+    assert "agent:antigravity-cli-harvest-approved" in stored["tags"]
+    assert handler.ratings[stored["content_hash"]]["rating"] == 1
+
+    res = subprocess.run(["sh", str(UNINSTALLER)], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert not installed_harvester.exists()
+
+
+def test_gemini_harvest_semantic_dedup_skips_paraphrase_and_respects_superseded_and_threshold(tmp_path, mock_memory_server):
+    base_url, handler = mock_memory_server
+
+    def fake_semantic(query):
+        q = query.lower()
+        if "fedora" in q:
+            return [
+                {
+                    "memory": {
+                        "content_hash": "u1",
+                        "content": "Primary workstation runs Fedora Linux.",
+                        "tags": [],
+                    },
+                    "similarity_score": 0.89,
+                }
+            ]
+        if "caddy" in q:
+            return [
+                {
+                    "memory": {
+                        "content_hash": "s1",
+                        "content": "Use Caddy instead of Nginx.",
+                        "tags": ["status:superseded"],
+                    },
+                    "similarity_score": 0.95,
+                }
+            ]
+        return []
+
+    handler.semantic_results = staticmethod(fake_semantic)
+
+    brain_dir = tmp_path / "brain"
+    logs_dir = brain_dir / "conv-sem" / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    events = [
+        {
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "created_at": "2026-12-20T10:00:00Z",
+            "content": "<USER_REQUEST>I use Fedora Linux on my main desktop workstation for development.</USER_REQUEST>",
+        },
+        {
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-20T10:00:05Z",
+            "content": "We decided to use Caddy instead of Nginx because automatic TLS simplifies deployment.",
+        },
+    ]
+    (logs_dir / "transcript.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in events) + "\n",
+        encoding="utf-8",
+    )
+
+    # Default threshold (0.82): Fedora paraphrase skipped (0.89 >= 0.82, untagged), Caddy staged (superseded ignored)
+    staging_default = tmp_path / "staging_default"
+    res = _run_gemini_harvester(
+        "--source", "antigravity",
+        "--agy-dir", str(brain_dir),
+        "--staging-dir", str(staging_default),
+        "--url", base_url,
+    )
+    assert res.returncode == 0, res.stderr
+    items = [json.loads(line) for line in (staging_default / "candidates.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(items) == 1, items
+    assert "Caddy" in items[0]["content"]
+    assert all("Fedora" not in i["content"] for i in items)
+
+    # Higher threshold (0.95): both Fedora (0.89 < 0.95) and Caddy staged
+    staging_high = tmp_path / "staging_high"
+    res = _run_gemini_harvester(
+        "--source", "antigravity",
+        "--agy-dir", str(brain_dir),
+        "--staging-dir", str(staging_high),
+        "--url", base_url,
+        "--force",
+        "--similarity-threshold", "0.95",
+    )
+    assert res.returncode == 0, res.stderr
+    items_high = [json.loads(line) for line in (staging_high / "candidates.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(items_high) == 2, items_high
+    joined_high = "\n".join(i["content"] for i in items_high)
+    assert "Fedora" in joined_high and "Caddy" in joined_high
+
+    # Disabled threshold (0): both Fedora and Caddy staged
+    staging_off = tmp_path / "staging_off"
+    res = _run_gemini_harvester(
+        "--source", "antigravity",
+        "--agy-dir", str(brain_dir),
+        "--staging-dir", str(staging_off),
+        "--url", base_url,
+        "--force",
+        "--similarity-threshold", "0",
+    )
+    assert res.returncode == 0, res.stderr
+    items_off = [json.loads(line) for line in (staging_off / "candidates.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(items_off) == 2, items_off
+    joined_off = "\n".join(i["content"] for i in items_off)
+    assert "Fedora" in joined_off and "Caddy" in joined_off
+
+
+def test_review_handles_409_duplicate_gracefully_and_continues(tmp_path, mock_memory_server):
+    base_url, handler = mock_memory_server
+    home = tmp_path / "home"
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir(parents=True)
+
+    _write_exec(
+        stub_bin / "uv",
+        f"""#!/bin/sh
+if [ "${{1:-}}" = "tool" ]; then
+    mkdir -p "${{HOME}}/.local/bin" "${{HOME}}/.local/share/uv/tools/mcp-memory-service/bin"
+    printf '#!/bin/sh\\nexit 0\\n' > "${{HOME}}/.local/bin/memory"
+    chmod +x "${{HOME}}/.local/bin/memory"
+    ln -sf {sys.executable} "${{HOME}}/.local/share/uv/tools/mcp-memory-service/bin/python"
+fi
+exit 0
+""",
+    )
+    _write_exec(stub_bin / "systemctl", "#!/bin/sh\nexit 0\n")
+    _write_exec(stub_bin / "curl", "#!/bin/sh\nexit 0\n")
+
+    env = os.environ.copy()
+    env["HOME"] = str(home)
+    env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+
+    res = subprocess.run(["sh", str(INSTALLER), "--no-seed"], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+    handler.store.append(
+        {
+            "content_hash": "existing_wal",
+            "content": "Use SQLite WAL mode for concurrent reads.",
+            "tags": ["tier:semantic", "scope:global", "status:active"],
+        }
+    )
+
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    candidates = [
+        {
+            "source": "antigravity-cli",
+            "project": "demo",
+            "suggested_scope": "scope:global",
+            "suggested_tier": "tier:semantic",
+            "suggested_tags": ["gemini-harvest"],
+            "content": "Use SQLite WAL mode for concurrent reads.",
+        },
+        {
+            "source": "antigravity-cli",
+            "project": "demo",
+            "suggested_scope": "scope:global",
+            "suggested_tier": "tier:profile",
+            "suggested_tags": ["gemini-harvest"],
+            "content": "Always run pytest before pushing commits.",
+        },
+    ]
+    (staging_dir / "candidates.jsonl").write_text(
+        "\n".join(json.dumps(c) for c in candidates) + "\n",
+        encoding="utf-8",
+    )
+
+    review_env = env.copy()
+    review_env["MCP_MEMORY_URL"] = base_url
+    review_env["MCP_MEMORY_STAGING_DIR"] = str(staging_dir)
+
+    res = subprocess.run(
+        [str(home / ".local" / "bin" / "review-memory-candidates")],
+        input="a\n\n\n\na\n\n\n\n",
+        env=review_env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "already" in res.stdout.lower()
+    assert not (staging_dir / "candidates.jsonl").exists()
+    assert len(handler.store) == 2
+    fresh = next(m for m in handler.store if "pytest" in m["content"])
+    assert handler.ratings[fresh["content_hash"]]["rating"] == 1

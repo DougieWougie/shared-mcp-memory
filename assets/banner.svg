@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-labelledby="title desc">
+  <title id="title">Shared Cross-Agent MCP Memory Suite</title>
+  <desc id="desc">Architecture banner showing Claude Code, Antigravity CLI, and Gemini CLI and Takeout connected to a local mcp-memory.service hub with anti-clutter staging, startup context sync, and daily atomic backups.</desc>
+
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="50%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#131c31"/>
+    </linearGradient>
+
+    <radialGradient id="hubGlow" cx="50%" cy="62%" r="42%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#0ea5e9" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="hubBorder" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#14b8a6" stop-opacity="0.75"/>
+    </linearGradient>
+
+    <linearGradient id="titleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="65%" stop-color="#e0f2fe"/>
+      <stop offset="100%" stop-color="#a5f3fc"/>
+    </linearGradient>
+
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" fill-opacity="0.45"/>
+    </pattern>
+
+    <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Outer background frame -->
+  <rect x="0" y="0" width="1200" height="420" rx="18" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1200" height="420" rx="18" fill="url(#dots)"/>
+  <rect x="0" y="0" width="1200" height="420" rx="18" fill="url(#hubGlow)"/>
+  <rect x="1" y="1" width="1198" height="418" rx="17" fill="none" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Top pill badges -->
+  <g font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="10.5" font-weight="600" letter-spacing="0.4">
+    <rect x="48" y="24" width="276" height="28" rx="14" fill="#0f2236" stroke="#1e3a5f" stroke-width="1"/>
+    <circle cx="66" cy="38" r="4" fill="#22d3ee"/>
+    <text x="194" y="42" text-anchor="middle" fill="#7dd3fc">FEDORA LINUX · LOCAL HTTP MCP</text>
+
+    <rect x="756" y="24" width="396" height="28" rx="14" fill="#172033" stroke="#334155" stroke-width="1"/>
+    <text x="954" y="42" text-anchor="middle" fill="#cbd5e1">PERSONAL WRAPPER · DOOBIDOO/MCP-MEMORY-SERVICE</text>
+  </g>
+
+  <!-- Centered title & subtitle -->
+  <text x="600" y="96" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, sans-serif" font-size="31" font-weight="700" fill="url(#titleGrad)" letter-spacing="-0.3">Shared Cross-Agent MCP Memory</text>
+  <text x="600" y="128" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, sans-serif" font-size="14.5" fill="#94a3b8">Unified local sqlite-vec + ONNX memory across Claude Code, Antigravity CLI &amp; Gemini</text>
+
+  <!-- Connectors: Left -> Hub -->
+  <g fill="none" stroke-width="2" stroke-linecap="round">
+    <path d="M 318 193 C 374 193, 376 226, 430 226" stroke="#f59e0b" stroke-opacity="0.72"/>
+    <path d="M 318 268 L 430 268" stroke="#22d3ee" stroke-opacity="0.82"/>
+    <path d="M 318 343 C 374 343, 376 310, 430 310" stroke="#a78bfa" stroke-opacity="0.72"/>
+  </g>
+
+  <!-- Connectors: Hub -> Right -->
+  <g fill="none" stroke-width="2" stroke-linecap="round">
+    <path d="M 770 226 C 824 226, 826 193, 882 193" stroke="#34d399" stroke-opacity="0.72"/>
+    <path d="M 770 268 L 882 268" stroke="#38bdf8" stroke-opacity="0.82"/>
+    <path d="M 770 310 C 824 310, 826 343, 882 343" stroke="#fb923c" stroke-opacity="0.72"/>
+  </g>
+
+  <!-- Connection endpoints -->
+  <g>
+    <circle cx="318" cy="193" r="3.5" fill="#f59e0b"/>
+    <circle cx="318" cy="268" r="3.5" fill="#22d3ee"/>
+    <circle cx="318" cy="343" r="3.5" fill="#a78bfa"/>
+    <circle cx="430" cy="226" r="3.5" fill="#f59e0b"/>
+    <circle cx="430" cy="268" r="3.5" fill="#22d3ee"/>
+    <circle cx="430" cy="310" r="3.5" fill="#a78bfa"/>
+
+    <circle cx="770" cy="226" r="3.5" fill="#34d399"/>
+    <circle cx="770" cy="268" r="3.5" fill="#38bdf8"/>
+    <circle cx="770" cy="310" r="3.5" fill="#fb923c"/>
+    <circle cx="882" cy="193" r="3.5" fill="#34d399"/>
+    <circle cx="882" cy="268" r="3.5" fill="#38bdf8"/>
+    <circle cx="882" cy="343" r="3.5" fill="#fb923c"/>
+  </g>
+
+  <!-- Left column cards: Agent Sources -->
+  <g font-family="DejaVu Sans, Liberation Sans, sans-serif">
+    <!-- Claude Code -->
+    <rect x="48" y="164" width="270" height="58" rx="10" fill="#111a2e" stroke="#24324d" stroke-width="1"/>
+    <rect x="48" y="164" width="5" height="58" rx="2.5" fill="#f59e0b"/>
+    <text x="68" y="189" font-size="14" font-weight="700" fill="#f1f5f9">Claude Code</text>
+    <text x="68" y="209" font-size="11.2" fill="#94a3b8">SessionStart · SessionEnd · notes</text>
+
+    <!-- Antigravity CLI -->
+    <rect x="48" y="239" width="270" height="58" rx="10" fill="#111a2e" stroke="#24324d" stroke-width="1"/>
+    <rect x="48" y="239" width="5" height="58" rx="2.5" fill="#22d3ee"/>
+    <text x="68" y="264" font-size="14" font-weight="700" fill="#f1f5f9">Antigravity CLI (agy)</text>
+    <text x="68" y="284" font-size="11.2" fill="#94a3b8">agy-mem sync · brain transcripts</text>
+
+    <!-- Gemini CLI & Takeout -->
+    <rect x="48" y="314" width="270" height="58" rx="10" fill="#111a2e" stroke="#24324d" stroke-width="1"/>
+    <rect x="48" y="314" width="5" height="58" rx="2.5" fill="#a78bfa"/>
+    <text x="68" y="339" font-size="14" font-weight="700" fill="#f1f5f9">Gemini CLI &amp; Takeout</text>
+    <text x="68" y="359" font-size="11.2" fill="#94a3b8">chats JSONL/JSON · MyActivity</text>
+  </g>
+
+  <!-- Center Hub -->
+  <g>
+    <rect x="430" y="164" width="340" height="208" rx="14" fill="#0d1729" stroke="url(#hubBorder)" stroke-width="1.8" filter="url(#softGlow)"/>
+    <rect x="430" y="164" width="340" height="208" rx="14" fill="#0d1729" stroke="url(#hubBorder)" stroke-width="1.4"/>
+
+    <!-- Minimal stacked-cylinder database icon -->
+    <g transform="translate(600, 198)" fill="none" stroke="#22d3ee" stroke-width="2">
+      <ellipse cx="0" cy="-12" rx="18" ry="6" fill="#0e293d"/>
+      <path d="M -18 -12 L -18 -1 A 18 6 0 0 0 18 -1 L 18 -12" fill="#0c2233"/>
+      <path d="M -18 -1 L -18 10 A 18 6 0 0 0 18 10 L 18 -1" fill="#0a1c2b"/>
+      <path d="M -18 -1 A 18 6 0 0 0 18 -1"/>
+    </g>
+
+    <text x="600" y="242" text-anchor="middle" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="18" font-weight="700" fill="#f8fafc">mcp-memory.service</text>
+    <text x="600" y="266" text-anchor="middle" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="11.2" fill="#67e8f9">http://127.0.0.1:8000 · systemd user</text>
+
+    <!-- Feature pills inside hub -->
+    <g font-family="DejaVu Sans, Liberation Sans, sans-serif" font-size="10.8" font-weight="600">
+      <rect x="446" y="286" width="84" height="26" rx="13" fill="#0f293a" stroke="#155e75" stroke-width="1"/>
+      <text x="488" y="303" text-anchor="middle" fill="#a5f3fc">sqlite-vec</text>
+
+      <rect x="538" y="286" width="102" height="26" rx="13" fill="#0f293a" stroke="#155e75" stroke-width="1"/>
+      <text x="589" y="303" text-anchor="middle" fill="#a5f3fc">ONNX MiniLM</text>
+
+      <rect x="648" y="286" width="106" height="26" rx="13" fill="#0f293a" stroke="#155e75" stroke-width="1"/>
+      <text x="701" y="303" text-anchor="middle" fill="#a5f3fc">DeBERTa Quality</text>
+    </g>
+
+    <line x1="454" y1="328" x2="746" y2="328" stroke="#1e293b" stroke-width="1"/>
+    <text x="600" y="350" text-anchor="middle" font-family="DejaVu Sans, Liberation Sans, sans-serif" font-size="11" fill="#94a3b8">4-tier taxonomy · semantic dedup · X-Agent-ID</text>
+  </g>
+
+  <!-- Right column cards: Outputs & Gates -->
+  <g font-family="DejaVu Sans, Liberation Sans, sans-serif">
+    <!-- Anti-Clutter Staging -->
+    <rect x="882" y="164" width="270" height="58" rx="10" fill="#111a2e" stroke="#24324d" stroke-width="1"/>
+    <rect x="882" y="164" width="5" height="58" rx="2.5" fill="#34d399"/>
+    <text x="902" y="189" font-size="14" font-weight="700" fill="#f1f5f9">Anti-Clutter Staging</text>
+    <text x="902" y="209" font-size="11.2" fill="#94a3b8">candidates.jsonl · manual review</text>
+
+    <!-- Startup Context Sync -->
+    <rect x="882" y="239" width="270" height="58" rx="10" fill="#111a2e" stroke="#24324d" stroke-width="1"/>
+    <rect x="882" y="239" width="5" height="58" rx="2.5" fill="#38bdf8"/>
+    <text x="902" y="264" font-size="14" font-weight="700" fill="#f1f5f9">Startup Context Sync</text>
+    <text x="902" y="284" font-size="11.2" fill="#94a3b8">.ai-context/memory-context.md</text>
+
+    <!-- Daily Atomic Backups -->
+    <rect x="882" y="314" width="270" height="58" rx="10" fill="#111a2e" stroke="#24324d" stroke-width="1"/>
+    <rect x="882" y="314" width="5" height="58" rx="2.5" fill="#fb923c"/>
+    <text x="902" y="339" font-size="14" font-weight="700" fill="#f1f5f9">Daily Atomic Backups</text>
+    <text x="902" y="359" font-size="11.2" fill="#94a3b8">SQLite snapshots · JSON &amp; Markdown</text>
+  </g>
+</svg>

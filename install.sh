@@ -7,10 +7,12 @@ set -eu
 #   - doobidoo/mcp-memory-service[sqlite,ml] (HTTP systemd user daemon)
 #   - Daily atomic SQLite backup + Markdown/JSON export timer
 #   - CLI utilities: sync-shared-memory-context, agy-mem, backup-mcp-memory,
-#     restore-mcp-memory, claude-harvest-stage, review-memory-candidates
+#     restore-mcp-memory, claude-harvest-stage, review-memory-candidates,
+#     harvest-gemini-history
 #   - MCP configs & instruction blocks for Claude Code and Antigravity CLI
 # ==============================================================================
 
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 MEMORY_PORT="8000"
 MEMORY_HOST="127.0.0.1"
 MEMORY_BASE_URL="http://${MEMORY_HOST}:${MEMORY_PORT}"
@@ -713,6 +715,7 @@ lines = [l for l in candidates_path.read_text(encoding="utf-8").splitlines() if 
 remaining = []
 promoted = 0
 discarded = 0
+skipped_dup = 0
 
 tier_map = {
     "1": "tier:semantic",
@@ -720,10 +723,12 @@ tier_map = {
     "3": "tier:procedural",
     "4": "tier:profile",
 }
+tier_reverse_map = {v: k for k, v in tier_map.items()}
 
 for idx, line in enumerate(lines, start=1):
     rec = json.loads(line)
-    print(f"\n--- Candidate {idx}/{len(lines)} (Project: {rec.get('project')}) ---")
+    source_label = f" | Source: {rec['source']}" if rec.get("source") else ""
+    print(f"\n--- Candidate {idx}/{len(lines)} (Project: {rec.get('project')}{source_label}) ---")
     print(rec["content"])
     print(f"Suggested scope: {rec.get('suggested_scope')} | Extra tags: {rec.get('suggested_tags')}")
     choice = input("[a]pprove, [d]iscard, [s]kip for later, [q]uit? ").strip().lower()
@@ -738,9 +743,10 @@ for idx, line in enumerate(lines, start=1):
         remaining.append(line)
         continue
 
+    default_tier_num = tier_reverse_map.get(rec.get("suggested_tier", ""), "1")
     print("Select tier: [1] semantic (ADR/fact)  [2] episodic (fix/milestone)  [3] procedural (workflow)  [4] profile")
-    tier_choice = input("Tier [1-4, default 1]: ").strip() or "1"
-    tier_tag = tier_map.get(tier_choice, "tier:semantic")
+    tier_choice = input(f"Tier [1-4, default {default_tier_num}]: ").strip() or default_tier_num
+    tier_tag = tier_map.get(tier_choice, tier_map[default_tier_num])
 
     scope_default = rec.get("suggested_scope", "scope:global")
     scope_tag = input(f"Scope [default {scope_default}]: ").strip() or scope_default
@@ -754,28 +760,42 @@ for idx, line in enumerate(lines, start=1):
     ]
     final_tags = sorted(set([tier_tag, scope_tag, "status:active"] + extra_tags))
 
+    agent_id = f"{rec['source']}-harvest-approved" if rec.get("source") else "claude-code-harvest-approved"
     payload = {"content": final_content, "tags": final_tags}
     req = urllib.request.Request(
         api_url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "X-Agent-ID": "claude-code-harvest-approved"},
+        headers={"Content-Type": "application/json", "X-Agent-ID": agent_id},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        if resp.status in (200, 201):
-            created = json.loads(resp.read().decode("utf-8") or "{}")
-            promoted += 1
-            print(f"Promoted with tags: {final_tags}")
-            content_hash = created.get("content_hash")
-            if not (content_hash and rate_approved(content_hash)):
-                print("Warning: could not record your approval as a quality rating.", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status in (200, 201):
+                created = json.loads(resp.read().decode("utf-8") or "{}")
+                promoted += 1
+                print(f"Promoted with tags: {final_tags}")
+                content_hash = created.get("content_hash")
+                if not (content_hash and rate_approved(content_hash)):
+                    print("Warning: could not record your approval as a quality rating.", file=sys.stderr)
+    except urllib.error.HTTPError as err:
+        detail = err.read().decode("utf-8", errors="replace").strip()
+        if err.code == 409 or "duplicate" in detail.lower() or "already exists" in detail.lower():
+            skipped_dup += 1
+            print(f"Skipped (already in memory store): {detail or 'duplicate memory'}")
+        else:
+            print(f"Error storing candidate ({err.code}): {detail}", file=sys.stderr)
+            remaining.append(line)
+    except urllib.error.URLError as err:
+        print(f"Error connecting to memory service: {err.reason}", file=sys.stderr)
+        remaining.append(line)
 
 if remaining:
     candidates_path.write_text("\n".join(remaining) + "\n", encoding="utf-8")
 else:
     candidates_path.unlink(missing_ok=True)
 
-print(f"\nReview complete: {promoted} promoted, {discarded} discarded, {len(remaining)} deferred.")
+dup_summary = f", {skipped_dup} duplicate(s) skipped" if skipped_dup else ""
+print(f"\nReview complete: {promoted} promoted, {discarded} discarded, {len(remaining)} deferred{dup_summary}.")
 PYEOF
 EOF
 
@@ -785,6 +805,11 @@ chmod +x "${BIN_DIR}/sync-shared-memory-context" \
          "${BIN_DIR}/restore-mcp-memory" \
          "${BIN_DIR}/claude-harvest-stage" \
          "${BIN_DIR}/review-memory-candidates"
+
+if [ -f "${SCRIPT_DIR}/harvest_gemini.sh" ]; then
+    cp "${SCRIPT_DIR}/harvest_gemini.sh" "${BIN_DIR}/harvest-gemini-history"
+    chmod +x "${BIN_DIR}/harvest-gemini-history"
+fi
 
 printf "==> [4/7] Configuring systemd user daemon and daily backup timer...\n"
 
